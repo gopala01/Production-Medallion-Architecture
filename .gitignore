@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+node_modules/
+dist/
+.env
+.DS_Store
+.pytest_cache/
+*.tsbuildinfo
+frontend/src/*.js
+frontend/src/*.d.ts
+frontend/vite.config.js
+frontend/vite.config.d.ts
