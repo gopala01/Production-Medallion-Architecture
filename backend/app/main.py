@@ -1,12 +1,15 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from typing import Literal, Optional
-from uuid import uuid4
+from typing import Optional
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+
+from app.adapters import catalog as catalog_adapter
+from app.adapters import pipeline as pipeline_adapter
+from app.adapters import secrets as secrets_adapter
+from app.config import get_settings
+from app.models import DatasetConfig, IngestionMode, OnboardRequest, Source, SourceType
 
 app = FastAPI(title="Medallion Platform API", version="0.1.0")
 app.add_middleware(
@@ -17,35 +20,19 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-SourceType = Literal["postgres", "files", "object_storage", "kafka"]
-IngestionMode = Literal["cdc", "incremental", "streaming", "snapshot"]
-
-class Source(BaseModel):
-    type: SourceType
-    name: str
-    object: str
-    has_cdc: bool = False
-    has_watermark: bool = True
-    continuous: bool = False
-
-class DatasetConfig(BaseModel):
-    name: str
-    source: Source
-    ingestion_mode: IngestionMode
-    primary_keys: list[str] = Field(default_factory=list)
-    sequence_column: Optional[str] = None
-    bronze_table: str
-    silver_table: str
-    quarantine_table: str
-    quality_rules: list[dict[str, object]] = Field(default_factory=list)
-
-class OnboardRequest(BaseModel):
-    source: Source
-    confirmed: bool = False
-
-DATASET = DatasetConfig(
+# In-memory dataset store — seeded with a demo record.
+# Populated from Unity Catalog on first /api/datasets call when configured.
+_DEMO_SOURCE = Source(
+    type="postgres",
+    name="postgres_dev",
+    object="public.customers",
+    has_cdc=True,
+    has_watermark=True,
+    continuous=False,
+)
+_DEMO_DATASET = DatasetConfig(
     name="customers",
-    source=Source(type="postgres", name="postgres_dev", object="public.customers", has_cdc=True),
+    source=_DEMO_SOURCE,
     ingestion_mode="cdc",
     primary_keys=["customer_id"],
     sequence_column="updated_at",
@@ -58,10 +45,25 @@ DATASET = DatasetConfig(
         {"column": "age", "rule": "range", "min": 0, "max": 120},
     ],
 )
+_datasets: dict[str, DatasetConfig] = {"customers": _DEMO_DATASET}
+_uc_loaded = False
+
+
+def _recommend_mode(source: Source) -> tuple[IngestionMode, str, float]:
+    if source.continuous or source.type == "kafka":
+        return "streaming", "Continuous events need a low-latency stream.", 0.94
+    if source.has_cdc:
+        return "cdc", "Change data capture preserves inserts, updates, and deletes.", 0.94
+    if source.has_watermark:
+        return "incremental", "A reliable watermark makes incremental loads efficient.", 0.94
+    return "snapshot", "No reliable change signal was found, so use periodic snapshots.", 0.81
+
 
 @app.get("/api/health")
 def health() -> dict[str, str]:
-    return {"status": "ok"}
+    cfg = get_settings()
+    return {"status": "ok", "databricks": "connected" if cfg.configured else "demo"}
+
 
 @app.get("/api/sources")
 def sources() -> list[dict[str, object]]:
@@ -72,53 +74,88 @@ def sources() -> list[dict[str, object]]:
         {"type": "kafka", "label": "Kafka", "detail": "Event stream", "icon": "radio"},
     ]
 
+
 @app.post("/api/recommend")
 def recommend(source: Source) -> dict[str, object]:
-    if source.continuous or source.type == "kafka":
-        mode, reason = "streaming", "Continuous events need a low-latency stream."
-    elif source.has_cdc:
-        mode, reason = "cdc", "Change data capture preserves inserts, updates, and deletes."
-    elif source.has_watermark:
-        mode, reason = "incremental", "A reliable watermark makes incremental loads efficient."
-    else:
-        mode, reason = "snapshot", "No reliable change signal was found, so use periodic snapshots."
-    return {"mode": mode, "reason": reason, "confidence": 0.94 if mode != "snapshot" else 0.81}
+    mode, reason, confidence = _recommend_mode(source)
+    return {"mode": mode, "reason": reason, "confidence": confidence}
+
 
 @app.post("/api/onboard", response_model=DatasetConfig)
 def onboard(request: OnboardRequest) -> DatasetConfig:
-    recommendation = recommend(request.source)
+    mode, _, _ = _recommend_mode(request.source)
     object_name = request.source.object.rsplit("/", 1)[-1].split(".")[0]
     name = object_name or "new_dataset"
-    return DatasetConfig(
+    cfg = get_settings()
+
+    config = DatasetConfig(
         name=name,
         source=request.source,
-        ingestion_mode=recommendation["mode"],
+        ingestion_mode=mode,
         primary_keys=["id"],
-        sequence_column="updated_at" if recommendation["mode"] in ("cdc", "incremental") else None,
-        bronze_table=f"platform.bronze.{name}",
-        silver_table=f"platform.silver.{name}",
-        quarantine_table=f"platform.quarantine.{name}",
+        sequence_column="updated_at" if mode in ("cdc", "incremental") else None,
+        bronze_table=f"{cfg.catalog}.bronze.{name}",
+        silver_table=f"{cfg.catalog}.silver.{name}",
+        quarantine_table=f"{cfg.catalog}.quarantine.{name}",
         quality_rules=[
             {"column": "id", "rule": "not_null"},
             {"column": "id", "rule": "unique"},
         ],
     )
+    _datasets[name] = config
+
+    # Ensure the three schemas exist in Unity Catalog.
+    if cfg.configured:
+        try:
+            catalog_adapter.ensure_schemas()
+        except Exception:
+            pass
+
+    return config
+
 
 @app.get("/api/datasets", response_model=list[DatasetConfig])
 def datasets() -> list[DatasetConfig]:
-    return [DATASET]
+    global _uc_loaded
+    if not _uc_loaded:
+        uc = catalog_adapter.list_datasets()
+        if uc is not None:
+            for d in uc:
+                _datasets[d.name] = d
+        _uc_loaded = True
+    return list(_datasets.values())
+
 
 @app.post("/api/datasets/{dataset_name}/run")
 def run_dataset(dataset_name: str) -> dict[str, object]:
+    dataset = _datasets.get(dataset_name)
+    if dataset is None:
+        raise HTTPException(status_code=404, detail=f"Dataset '{dataset_name}' not found.")
+    return pipeline_adapter.submit_run(dataset)
+
+
+@app.post("/api/datasets/{dataset_name}/credentials")
+def store_credentials(
+    dataset_name: str,
+    credentials: dict[str, str],
+) -> dict[str, object]:
+    """
+    Store source connection credentials in the Databricks secret scope.
+    Keys are namespaced under the source connection name to allow reuse
+    across multiple datasets sharing the same source.
+    """
+    dataset = _datasets.get(dataset_name)
+    if dataset is None:
+        raise HTTPException(status_code=404, detail=f"Dataset '{dataset_name}' not found.")
+    ok = secrets_adapter.put_source_credentials(dataset.source.name, credentials)
+    scope = get_settings().secret_scope
     return {
-        "run_id": f"run_{uuid4().hex[:8]}",
-        "dataset": dataset_name,
-        "status": "completed",
-        "completed_at": datetime.now(timezone.utc).isoformat(),
-        "records_read": 12840,
-        "records_written": 12694,
-        "records_rejected": 146,
-        "duration_seconds": 42,
-        "layers": {"bronze": "written", "silver": "written", "quarantine": "written"},
-        "quality": {"null_percent": 0.8, "duplicates": 37, "schema_failures": 0, "rule_failures": 109},
+        "stored": ok,
+        "scope": scope if ok else None,
+        "prefix": dataset.source.name.replace("-", "_") if ok else None,
+        "message": (
+            f"Credentials written to secret scope '{scope}'."
+            if ok
+            else "Databricks not configured — credentials not persisted."
+        ),
     }

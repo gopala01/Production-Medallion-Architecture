@@ -1,0 +1,88 @@
+bundle:
+  name: medallion-console
+
+workspace:
+  host: ${var.databricks_host}
+
+variables:
+  databricks_host:
+    description: Workspace URL (e.g. https://adb-xxx.azuredatabricks.net)
+  warehouse_id:
+    description: SQL warehouse ID used for schema DDL and quality queries
+    default: ""
+
+targets:
+  dev:
+    mode: development
+    default: true
+
+  prod:
+    mode: production
+
+# Build the Python wheel before deploying.
+artifacts:
+  medallion_jobs:
+    type: whl
+    path: ./jobs
+
+resources:
+  jobs:
+    bronze_silver_pipeline:
+      name: "Medallion Bronze-Silver [${bundle.target}]"
+
+      # Job-level parameters are passed through to task named_parameters below.
+      parameters:
+        - name: dataset_name
+          default: ""
+        - name: catalog
+          default: platform
+        - name: source_type
+          default: postgres
+        - name: source_object
+          default: ""
+        - name: ingestion_mode
+          default: snapshot
+        - name: primary_keys
+          default: id
+        - name: quality_rules
+          default: "[]"
+
+      tasks:
+        - task_key: ingest_bronze
+          python_wheel_task:
+            package_name: medallion_jobs
+            entry_point: ingest_bronze
+            named_parameters:
+              dataset_name: "{{job.parameters.dataset_name}}"
+              catalog: "{{job.parameters.catalog}}"
+              source_type: "{{job.parameters.source_type}}"
+              source_object: "{{job.parameters.source_object}}"
+              ingestion_mode: "{{job.parameters.ingestion_mode}}"
+          libraries:
+            - whl: ./jobs/dist/*.whl
+          environment_key: default
+
+        - task_key: promote_silver
+          depends_on:
+            - task_key: ingest_bronze
+          python_wheel_task:
+            package_name: medallion_jobs
+            entry_point: promote_silver
+            named_parameters:
+              dataset_name: "{{job.parameters.dataset_name}}"
+              catalog: "{{job.parameters.catalog}}"
+              primary_keys: "{{job.parameters.primary_keys}}"
+              quality_rules: "{{job.parameters.quality_rules}}"
+          libraries:
+            - whl: ./jobs/dist/*.whl
+          environment_key: default
+
+      environments:
+        - environment_key: default
+          spec:
+            client: "1"
+            dependencies:
+              - delta-spark>=3.0
+
+      email_notifications:
+        no_alert_for_skipped_runs: true

@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.backends.legacy:build"
+
+[project]
+name = "medallion-jobs"
+version = "0.1.0"
+requires-python = ">=3.10"
+# delta-spark and pyspark are provided by the Databricks cluster runtime.
+# List them here so the package is installable locally for testing.
+dependencies = []
+
+[project.scripts]
+ingest_bronze = "medallion_jobs.bronze:main"
+promote_silver = "medallion_jobs.silver:main"
